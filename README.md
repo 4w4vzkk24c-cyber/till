@@ -58,10 +58,13 @@ open artifacts/DerivedData/Build/Products/Debug/Till.app
 
 | Type this | What happens |
 |---|---|
-| `in 20 min`, `20m`, `in 2 hours`, `3 days` | counts down from now |
+| `in 20 min`, `20m`, `in 2 hours`, `3 days`, `in 2 weeks`, `90 seconds` | counts down from now |
+| `in a week`, `an hour`, `in half an hour` | the same, in words |
 | `1 day 2 hours`, `1h30m`, `1 hour and 30 minutes` | units combine, in any order, each used once |
-| `Fri 5pm`, `fri 5:30pm`, `tomorrow 9am` | counts down to that time |
-| `Nov 15` | asks which time that day |
+| `5pm`, `at 17:00`, `noon`, `midnight` | the next time the clock shows it: today if it is still ahead, otherwise tomorrow |
+| `Fri 5pm`, `fri 17:00`, `tomorrow at noon` | counts down to that time |
+| `Nov 15 5pm`, `15th Nov at noon`, `15 November 2027 9am` | a date and a time together; a year is optional |
+| `Nov 15`, `15 Nov` | asks which time that day |
 
 **Tiles.** A neutral tile is counting. An amber outline means it is close to due. A solid red tile is overdue, and its **Done** button is the only way to clear it. A dashed tile is paused. Press the control on a tile to pause or resume it. Right-click a tile to **Edit** its deadline.
 

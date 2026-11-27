@@ -33,19 +33,28 @@ public enum NaturalDeadlineError: Error, Equatable, Sendable {
     public var hint: String {
         switch self {
         case .empty: return "Try “in 20 min”, “Fri 5pm” or “Nov 15”."
-        case .unrecognized: return "Try “in 20 min”, “Fri 5pm” or “Nov 15”."
+        case .unrecognized: return "Try “in 20 min”, “5pm”, “Fri 5pm” or “Nov 15”."
         case .repeatedUnit: return "Use each unit once, e.g. “1 day 2 hours”."
         case .nonPositiveAmount: return "Use an amount of 1 or more."
         case .amountTooLarge: return "That amount is too large."
         case .missingTime: return "Add a time, e.g. “Fri 5pm” or “tomorrow 9am”."
-        case .invalidTime: return "Use a time like 5pm, 5:30pm or 12am."
+        case .invalidTime: return "Use a time like 5pm, 5:30pm, 17:00 or noon."
         case .invalidDate: return "That date doesn’t exist, e.g. “Nov 15”."
         case .alreadyPassed: return "That time has already passed."
         }
     }
 }
 
-/// Pure natural-language deadline parser (design §7.1). Stateless, no clock inside.
+/// Pure natural-language deadline parser (design §7.1, widened 2026-11-27). Stateless, no
+/// clock inside.
+///
+/// Forms (case-insensitive, commas ignored, `@` means `at`):
+/// - durations: `[in] 20 min`, `1 day 2 hours`, `2 weeks`, `90 seconds`, `a week`, `an hour`,
+///   `half an hour`; each unit at most once, any order;
+/// - a day and a time: `today|tomorrow|fri [at] 5pm|17:00|noon|midnight`;
+/// - a bare time: `5pm`, `at 17:00`, `noon`: the next time the clock shows it;
+/// - a date, optionally with a year and a time: `Nov 15`, `15 Nov`, `Nov 15th 5pm`,
+///   `15 November 2027 at noon`. A date without a time asks for one (`timePromptRequired`).
 public enum NaturalDeadline {
     public static let quickApproachWindow: TimeInterval = 30 * 60
     public static let datedApproachWindow: TimeInterval = 2 * 60 * 60
@@ -58,22 +67,15 @@ public enum NaturalDeadline {
         var cal = calendar
         cal.timeZone = timeZone
 
-        let tokens = input.lowercased()
-            .split(whereSeparator: { $0.isWhitespace })
-            .map(String.init)
+        let tokens = tokenize(input)
         guard let first = tokens.first else { throw NaturalDeadlineError.empty }
         let rest = Array(tokens.dropFirst())
 
         if first == "in" {
             return try parseQuick(rest, now: now, calendar: cal)
         }
-        // "in" is optional: input that starts with a digit is a duration ("90 min",
-        // "1 day 2 hours", "1h30m").
-        if first.first.map(isDigit) == true {
-            return try parseQuick(tokens, now: now, calendar: cal)
-        }
         if first == "today" || first == "tomorrow" {
-            let (hour, minute) = try parseClock(rest)
+            let (hour, minute) = try parseClock(withoutLeadingAt(rest))
             let offset = first == "today" ? 0 : 1
             guard let moment = resolveMoment(dayOffset: offset, hour: hour, minute: minute, now: now, calendar: cal) else {
                 throw NaturalDeadlineError.unrecognized
@@ -82,7 +84,7 @@ public enum NaturalDeadline {
             return dated(moment)
         }
         if let weekday = weekdayNumber(first) {
-            let (hour, minute) = try parseClock(rest)
+            let (hour, minute) = try parseClock(withoutLeadingAt(rest))
             let today = cal.startOfDay(for: now)
             let current = cal.component(.weekday, from: today)
             let delta = (weekday - current + 7) % 7
@@ -98,7 +100,17 @@ public enum NaturalDeadline {
             return dated(moment)
         }
         if let month = monthNumber(first) {
-            return try parsePlainDate(month: month, rest: rest, now: now, calendar: cal)
+            guard let day = rest.first.flatMap(dayNumber) else { throw NaturalDeadlineError.unrecognized }
+            return try parseDate(day: day, month: month, rest: Array(rest.dropFirst()), now: now, calendar: cal)
+        }
+        if first == "at" || first == "noon" || first == "midnight" {
+            return try parseBareClock(tokens, now: now, calendar: cal)
+        }
+        if first == "a" || first == "an" || first == "half" {
+            return try parseQuick(tokens, now: now, calendar: cal)
+        }
+        if first.first.map(isDigit) == true {
+            return try parseDigitFirst(tokens, now: now, calendar: cal)
         }
         throw NaturalDeadlineError.unrecognized
     }
@@ -125,15 +137,45 @@ public enum NaturalDeadline {
             timePromptRequired: false)
     }
 
-    // MARK: - Quick: [in] <N> <unit> [<N> <unit> ...]
+    // MARK: - Tokens and routing
+
+    /// Lowercased words; commas are dropped and `@` reads as `at`.
+    private static func tokenize(_ input: String) -> [String] {
+        input.lowercased()
+            .replacingOccurrences(of: ",", with: " ")
+            .replacingOccurrences(of: "@", with: " at ")
+            .split(whereSeparator: { $0.isWhitespace })
+            .map(String.init)
+    }
+
+    private static func withoutLeadingAt(_ tokens: [String]) -> [String] {
+        tokens.first == "at" ? Array(tokens.dropFirst()) : tokens
+    }
+
+    /// Input that starts with a digit is a day-first date ("15 nov"), a duration ("5m",
+    /// "1h30m") or a bare clock ("5pm", "17:00"), tried in that order. Only when the duration
+    /// scan reports `unrecognized` is a clock considered, so a duration's own errors (zero,
+    /// too large, repeated unit) are returned as they are.
+    private static func parseDigitFirst(_ tokens: [String], now: Date, calendar cal: Calendar) throws -> ParsedDeadline {
+        if tokens.count >= 2, let day = dayNumber(tokens[0]), let month = monthNumber(tokens[1]) {
+            return try parseDate(day: day, month: month, rest: Array(tokens.dropFirst(2)), now: now, calendar: cal)
+        }
+        do {
+            return try parseQuick(tokens, now: now, calendar: cal)
+        } catch NaturalDeadlineError.unrecognized {
+            guard looksLikeClock(tokens.joined()) else { throw NaturalDeadlineError.unrecognized }
+            return try parseBareClock(tokens, now: now, calendar: cal)
+        }
+    }
+
+    // MARK: - Durations: [in] <N> <unit> [<N> <unit> ...]
 
     /// One or more amount/unit pairs, each unit at most once, in any order: "20 min",
-    /// "1h30m", "1 day 2 hours", "1 hour and 30 minutes", "1 hour, 30 minutes". The pairs
-    /// are added in one calendar step, so days keep wall-clock time across DST.
+    /// "1h30m", "1 day 2 hours", "2 weeks", "90 seconds", "an hour", "half an hour",
+    /// "1 hour and 30 minutes". The pairs are added in one calendar step, so days and weeks
+    /// keep wall-clock time across DST.
     private static func parseQuick(_ args: [String], now: Date, calendar cal: Calendar) throws -> ParsedDeadline {
-        let text = args.filter { $0 != "and" }
-            .joined(separator: " ")
-            .replacingOccurrences(of: ",", with: " ")
+        let text = expandWordAmounts(args.filter { $0 != "and" }).joined(separator: " ")
         let chars = Array(text)
         var i = 0
         func skipSpaces() { while i < chars.count, chars[i].isWhitespace { i += 1 } }
@@ -158,13 +200,7 @@ public enum NaturalDeadline {
             guard amount > 0 else { throw NaturalDeadlineError.nonPositiveAmount }
             guard amount <= maxAmount else { throw NaturalDeadlineError.amountTooLarge }
 
-            let component: Calendar.Component
-            switch unit {
-            case "min", "m", "mins", "minute", "minutes": component = .minute
-            case "h", "hr", "hour", "hours": component = .hour
-            case "d", "day", "days": component = .day
-            default: throw NaturalDeadlineError.unrecognized
-            }
+            guard let component = unitComponent(unit) else { throw NaturalDeadlineError.unrecognized }
             guard seen.insert(component).inserted else { throw NaturalDeadlineError.repeatedUnit }
             components.setValue(amount, for: component)
             skipSpaces()
@@ -178,60 +214,168 @@ public enum NaturalDeadline {
             timePromptRequired: false)
     }
 
-    // MARK: - Plain date: Mon D
-
-    private static func parsePlainDate(
-        month: Int, rest: [String], now: Date, calendar cal: Calendar
-    ) throws -> ParsedDeadline {
-        guard rest.count == 1, rest[0].allSatisfy(isDigit), rest[0].count <= 2,
-              let day = Int(rest[0]) else {
-            throw NaturalDeadlineError.unrecognized
+    private static func unitComponent(_ word: String) -> Calendar.Component? {
+        switch word {
+        case "s", "sec", "secs", "second", "seconds": return .second
+        case "min", "m", "mins", "minute", "minutes": return .minute
+        case "h", "hr", "hrs", "hour", "hours": return .hour
+        case "d", "day", "days": return .day
+        case "w", "wk", "wks", "week", "weeks": return .weekOfYear
+        default: return nil
         }
+    }
+
+    /// Rewrites `a`/`an` before a unit as `1`, and `half` (an) hour/minute/day/week as the
+    /// equivalent whole amount in a smaller unit, so the digit scanner reads them: "an hour"
+    /// is "1 hour"; "half an hour" is "30 min"; "half a day" is "12 hours".
+    private static func expandWordAmounts(_ tokens: [String]) -> [String] {
+        var out: [String] = []
+        var i = 0
+        while i < tokens.count {
+            let token = tokens[i]
+            if token == "half" {
+                var j = i + 1
+                if j < tokens.count, tokens[j] == "a" || tokens[j] == "an" { j += 1 }
+                if j < tokens.count, let unit = unitComponent(tokens[j]), let half = halfOf(unit) {
+                    out.append(contentsOf: half)
+                    i = j + 1
+                    continue
+                }
+            }
+            if token == "a" || token == "an", i + 1 < tokens.count, unitComponent(tokens[i + 1]) != nil {
+                out.append("1")
+                i += 1
+                continue
+            }
+            out.append(token)
+            i += 1
+        }
+        return out
+    }
+
+    private static func halfOf(_ unit: Calendar.Component) -> [String]? {
+        switch unit {
+        case .minute: return ["30", "sec"]
+        case .hour: return ["30", "min"]
+        case .day: return ["12", "hours"]
+        case .weekOfYear: return ["84", "hours"]
+        default: return nil
+        }
+    }
+
+    // MARK: - Dates: <Mon> <D> or <D> <Mon>, then optional year and time
+
+    private static func parseDate(
+        day: Int, month: Int, rest: [String], now: Date, calendar cal: Calendar
+    ) throws -> ParsedDeadline {
         guard (1...31).contains(day) else { throw NaturalDeadlineError.invalidDate }
+
+        var remaining = rest
+        var year: Int?
+        if let candidate = remaining.first, candidate.count == 4, candidate.allSatisfy(isDigit),
+           let value = Int(candidate) {
+            year = value
+            remaining.removeFirst()
+        }
+        let hadAt = remaining.first == "at"
+        remaining = withoutLeadingAt(remaining)
+        var time: (hour: Int, minute: Int)?
+        if remaining.isEmpty {
+            if hadAt { throw NaturalDeadlineError.missingTime }
+        } else {
+            time = try parseClock(remaining)
+        }
 
         let today = cal.startOfDay(for: now)
         let currentYear = cal.component(.year, from: now)
-        // Next occurrence: this year if the day is today or later, else next year.
-        // Searches ahead so Feb 29 lands on the next leap year; Calendar is lenient and
-        // rolls impossible dates over, so the components are verified.
-        for year in currentYear...(currentYear + 8) {
-            var comps = DateComponents()
-            comps.year = year
-            comps.month = month
-            comps.day = day
-            comps.hour = suggestedHour
-            comps.minute = 0
-            comps.second = 0
-            guard let date = cal.date(from: comps) else { continue }
-            let back = cal.dateComponents([.year, .month, .day], from: date)
-            guard back.year == year, back.month == month, back.day == day else { continue }
-            guard cal.startOfDay(for: date) >= today else { continue }
+        let hour = time?.hour ?? suggestedHour
+        let minute = time?.minute ?? 0
+
+        let moment: Date
+        if let year {
+            guard year <= currentYear + 100 else { throw NaturalDeadlineError.invalidDate }
+            guard let date = exactDate(year: year, month: month, day: day, hour: hour, minute: minute, calendar: cal) else {
+                throw NaturalDeadlineError.invalidDate
+            }
+            guard cal.startOfDay(for: date) >= today else { throw NaturalDeadlineError.alreadyPassed }
+            moment = date
+        } else {
+            // Next occurrence: this year if the day is today or later, else next year.
+            // Searches ahead so Feb 29 lands on the next leap year.
+            var found: Date?
+            for candidateYear in currentYear...(currentYear + 8) {
+                guard let date = exactDate(
+                    year: candidateYear, month: month, day: day, hour: hour, minute: minute, calendar: cal),
+                    cal.startOfDay(for: date) >= today else { continue }
+                found = date
+                break
+            }
+            guard let date = found else { throw NaturalDeadlineError.invalidDate }
+            moment = date
+        }
+
+        // A date alone asks for a time. A date with a time must be in the future.
+        if time == nil {
             return ParsedDeadline(
-                deadline: date, approachWindow: datedApproachWindow, kind: .dated,
+                deadline: moment, approachWindow: datedApproachWindow, kind: .dated,
                 timePromptRequired: true)
         }
-        throw NaturalDeadlineError.invalidDate
+        guard moment > now else { throw NaturalDeadlineError.alreadyPassed }
+        return dated(moment)
+    }
+
+    /// Calendar is lenient and rolls impossible dates over, so the components are verified.
+    private static func exactDate(
+        year: Int, month: Int, day: Int, hour: Int, minute: Int, calendar cal: Calendar
+    ) -> Date? {
+        var comps = DateComponents()
+        comps.year = year
+        comps.month = month
+        comps.day = day
+        comps.hour = hour
+        comps.minute = minute
+        comps.second = 0
+        guard let date = cal.date(from: comps) else { return nil }
+        let back = cal.dateComponents([.year, .month, .day], from: date)
+        guard back.year == year, back.month == month, back.day == day else { return nil }
+        return date
+    }
+
+    /// A day of the month with an optional ordinal suffix: `15`, `15th`, `1st`. Any one or
+    /// two digit number is returned so an out-of-range day is `invalidDate`, not unrecognised.
+    private static func dayNumber(_ token: String) -> Int? {
+        var digits = token
+        for suffix in ["st", "nd", "rd", "th"] where token.hasSuffix(suffix) {
+            digits = String(token.dropLast(2))
+            break
+        }
+        guard !digits.isEmpty, digits.count <= 2, digits.allSatisfy(isDigit) else { return nil }
+        return Int(digits)
     }
 
     // MARK: - Clock
 
-    /// `[H][:MM] am|pm`, optionally with a space before am/pm ("5 pm").
+    /// A clock time: `5pm`, `5 pm`, `5:30pm`, 24-hour `17:00` (the colon is required),
+    /// `noon` or `midnight`. 12-hour times need an hour from 1 to 12.
     private static func parseClock(_ tokens: [String]) throws -> (hour: Int, minute: Int) {
         let joined = tokens.joined()
         guard !joined.isEmpty else { throw NaturalDeadlineError.missingTime }
-        let isPM: Bool
-        if joined.hasSuffix("pm") {
+        if joined == "noon" { return (12, 0) }
+        if joined == "midnight" { return (0, 0) }
+
+        var body = Substring(joined)
+        var isPM: Bool?
+        if body.hasSuffix("pm") {
             isPM = true
-        } else if joined.hasSuffix("am") {
+            body = body.dropLast(2)
+        } else if body.hasSuffix("am") {
             isPM = false
-        } else {
-            throw NaturalDeadlineError.invalidTime
+            body = body.dropLast(2)
         }
-        let body = joined.dropLast(2)
         let parts = body.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
         guard parts.count == 1 || parts.count == 2 else { throw NaturalDeadlineError.invalidTime }
         guard !parts[0].isEmpty, parts[0].count <= 2, parts[0].allSatisfy(isDigit),
-              let hour12 = Int(parts[0]), (1...12).contains(hour12) else {
+              let hourValue = Int(parts[0]) else {
             throw NaturalDeadlineError.invalidTime
         }
         var minute = 0
@@ -242,7 +386,38 @@ public enum NaturalDeadline {
             }
             minute = m
         }
-        return (hour12 % 12 + (isPM ? 12 : 0), minute)
+        if let isPM {
+            guard (1...12).contains(hourValue) else { throw NaturalDeadlineError.invalidTime }
+            return (hourValue % 12 + (isPM ? 12 : 0), minute)
+        }
+        // No am/pm: only 24-hour with a colon is a time; a bare number is not.
+        guard parts.count == 2, (0...23).contains(hourValue) else { throw NaturalDeadlineError.invalidTime }
+        return (hourValue, minute)
+    }
+
+    /// Whether text has the shape of a clock (`5pm`, `5:30`, `17:00am`) without checking the
+    /// numbers, so `13pm` is reported as an invalid time while `20 min extra` is not a clock.
+    private static func looksLikeClock(_ text: String) -> Bool {
+        var body = Substring(text)
+        var hasMeridiem = false
+        if body.hasSuffix("am") || body.hasSuffix("pm") {
+            body = body.dropLast(2)
+            hasMeridiem = true
+        }
+        let parts = body.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 1 || parts.count == 2 else { return false }
+        guard parts.allSatisfy({ !$0.isEmpty && $0.count <= 2 && $0.allSatisfy(isDigit) }) else { return false }
+        return hasMeridiem || parts.count == 2
+    }
+
+    /// A bare time: the next moment the clock shows it. Later today if that is still ahead,
+    /// otherwise tomorrow.
+    private static func parseBareClock(_ tokens: [String], now: Date, calendar cal: Calendar) throws -> ParsedDeadline {
+        let (hour, minute) = try parseClock(withoutLeadingAt(tokens))
+        guard let today = resolveMoment(dayOffset: 0, hour: hour, minute: minute, now: now, calendar: cal),
+              let tomorrow = resolveMoment(dayOffset: 1, hour: hour, minute: minute, now: now, calendar: cal)
+        else { throw NaturalDeadlineError.unrecognized }
+        return dated(today > now ? today : tomorrow)
     }
 
     // MARK: - Helpers

@@ -16,6 +16,13 @@ import Testing
 
     @Test func hoursAndMinutes() { #expect(echo("in 90 min") == "Today 11:30 AM, in 1 h 30 min") }
 
+    @Test func bareTimeAndWiderForms() {
+        #expect(echo("5pm") == "Today 5:00 PM, in 7 h")
+        #expect(echo("noon") == "Today 12:00 PM, in 2 h")
+        #expect(echo("Nov 15 5pm") == "Nov 15 5:00 PM, in 12 d 7 h")
+        #expect(echo("in 2 weeks") == "Nov 17 10:00 AM, in 14 d")
+    }
+
     @Test func compoundDurationWithoutIn() {
         #expect(echo("1 day 2 hours") == "Tomorrow 12:00 PM, in 1 d 2 h")
     }
