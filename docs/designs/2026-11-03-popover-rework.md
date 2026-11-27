@@ -69,3 +69,19 @@ New chips, and the composer's icon tile, start with `hugeicons:bio-energy`. The 
 ## About and credits (operator decision, 2026-11-03)
 The gear menu gains `About Till` above `Quit Till`. It opens the standard macOS About panel with the icon credits as its credits text (`Credits.text()`): each bundled set's author, license and a link, the icon names it supplies, the CC BY 4.0 attributions (Emoji One, Font Awesome), a trademark disclaimer for the Claude, OpenAI, Z.ai, opencode and Ollama marks, and a note that icons picked from Iconify keep their own licenses. A test requires every bundled icon collection to have a credit, so a new bundled icon cannot ship without one. This is the one system window the app opens; the design's "no secondary windows" applies to Till's own UI, and the panel is user-initiated and standard. Still to add: the exact upstream MIT license text for Hugeicons, with icons and @icons (operator offered to source them).
 
+## Deadline input grammar (operator decision, 2026-11-27)
+Widens the duration rules above. The operator asked why the parser was so weak next to open-source ones; the answer was the design's "zero third-party runtime dependencies" rule plus a narrow original scope (the mature parsers are in Python, Java and JavaScript; the Swift ones are small or abandoned), so the parser was extended in place (`NaturalDeadline`, still pure and deterministic) and not replaced. Case-insensitive; commas are ignored; `@` reads as `at`.
+
+| Family | Accepted | Notes |
+|---|---|---|
+| Durations | `[in] 20 min`, `1 day 2 hours`, `2 weeks`, `90 seconds`, `1h30m` | units `s`, `min`, `h`, `d`, `w` and their spellings; each unit once; days and weeks keep wall-clock time across DST |
+| Word amounts | `a week`, `an hour`, `half an hour`, `half a day` | `a`/`an` = 1; half of an hour is 30 min, of a minute 30 s, of a day 12 h, of a week 84 h |
+| Clock | `5pm`, `5 pm`, `5:30pm`, `17:00`, `9:30`, `noon`, `midnight` | 24-hour needs the colon; 12-hour needs 1 to 12; optional leading `at` |
+| Day and clock | `today`, `tomorrow`, a weekday, then a clock | unchanged except for the wider clock |
+| Bare clock | `5pm`, `at 17:00`, `noon` | the next time the clock shows it: later today if still ahead, otherwise tomorrow |
+| Date | `Nov 15`, `15 Nov`, `Nov 15th`, optional 4-digit year | no time asks for one (09:00 proposed); no year means the next occurrence |
+| Date and clock | `Nov 15 5pm`, `15th Nov at noon`, `Nov 15, 2027 9am` | must be in the future, else "already passed" |
+
+Routing of input that starts with a digit: a day-first date (`15 nov`), else a duration (`5m` is minutes), and only if the duration scan finds nothing recognisable, a bare clock (`5pm`, `17:00`). A duration's own errors (zero, too large, repeated unit) are returned unchanged.
+Not in this pass, needs an operator decision: `next Friday`; `tonight` and `end of day` (they need a time-of-day policy); decimals such as `1.5 hours`.
+
